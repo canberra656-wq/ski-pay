@@ -321,8 +321,10 @@ async def delete_card(card_id: str, user: dict = Depends(require_trader)):
 @api_router.get("/trader/transactions")
 async def get_trader_transactions(user: dict = Depends(require_trader)):
     trader = await db.traders.find_one({"user_id": user['id']}, {"_id": 0})
+    # Если профиль трейдера не найден — возвращаем пустой список.
+    # Это предотвращает постоянные 404 на фронтенде при циклическом опросе.
     if not trader:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Trader profile not found")
+        return []
     
     # Check for expired transactions and disable trader if needed
     now = datetime.now(timezone.utc)
@@ -360,9 +362,16 @@ async def get_trader_transactions(user: dict = Depends(require_trader)):
 @api_router.get("/trader/info")
 async def get_trader_info(user: dict = Depends(require_trader)):
     trader = await db.traders.find_one({"user_id": user['id']}, {"_id": 0})
+    # Если профиль трейдера не найден — возвращаем безопасный пустой объект вместо 404.
     if not trader:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Trader profile not found")
-    
+        return {
+            "id": None,
+            "email": user.get('email'),
+            "usdt_balance": 0.0,
+            "is_working": False,
+            "is_blocked": False
+        }
+
     return {
         "id": trader['id'],
         "email": trader.get('email', user['email']),
