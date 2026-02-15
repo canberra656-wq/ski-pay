@@ -12,6 +12,7 @@ import ThemeToggle from '../components/ThemeToggle';
 const UserDashboard = () => {
   const { user, token, logout, API_URL } = useContext(AuthContext);
   const [amount, setAmount] = useState('');
+  const [publicSettings, setPublicSettings] = useState({ commission_rate: 8, usd_to_uah_rate: 41.5 });
   const [transactions, setTransactions] = useState([]);
   const [stats, setStats] = useState(null);
   const [cardDetails, setCardDetails] = useState(null);
@@ -26,6 +27,7 @@ const UserDashboard = () => {
     fetchTransactions();
     fetchStats();
     fetchWithdrawals();
+    fetchPublicSettings();
     
     // Автообновление данных каждые 5 секунд
     const interval = setInterval(() => {
@@ -36,6 +38,15 @@ const UserDashboard = () => {
     
     return () => clearInterval(interval);
   }, []);
+
+  const fetchPublicSettings = async () => {
+    try {
+      const res = await axios.get(`${API_URL}/api/settings/public`);
+      setPublicSettings(res.data);
+    } catch (error) {
+      console.error('Ошибка загрузки публичных настроек');
+    }
+  };
 
   const fetchTransactions = async () => {
     try {
@@ -242,7 +253,7 @@ const UserDashboard = () => {
         <div className="glass-card rounded-2xl p-6 mb-6 hover-lift animate-fade-in">
           <h3 className="text-xl font-semibold mb-4">Пополнить баланс</h3>
           <p className="text-sm text-gray-600 mb-3">
-            Введите желаемую сумму пополнения. Комиссия 9% будет добавлена к оплате.
+            Введите желаемую сумму пополнения. Комиссия {publicSettings.commission_rate}% будет добавлена к оплате.
           </p>
           <div className="flex gap-3">
             <div className="flex-1">
@@ -255,7 +266,7 @@ const UserDashboard = () => {
               />
               {amount && parseFloat(amount) > 0 && (
                 <p className="text-xs text-gray-500 mt-1">
-                  К оплате: {(parseFloat(amount) * 1.09).toFixed(2)} UAH (включая комиссию 9%)
+                  К оплате: {(parseFloat(amount) * (1 + (publicSettings.commission_rate || 0) / 100)).toFixed(2)} UAH (включая комиссию {publicSettings.commission_rate}%)
                 </p>
               )}
             </div>
@@ -291,7 +302,7 @@ const UserDashboard = () => {
                           {tx.usdt_amount ? `${tx.usdt_amount.toFixed(2)} USDT` : 'Ожидание'}
                         </span>
                       </div>
-                      <p className="text-sm text-gray-600">{tx.amount.toFixed(2)} UAH</p>
+                      <p className="text-sm text-gray-600">{(tx.amount_to_pay ?? tx.amount).toFixed(2)} UAH</p>
                       <p className="text-xs text-gray-500">
                         {new Date(tx.created_at).toLocaleString('ru-RU')}
                       </p>

@@ -18,13 +18,15 @@ const TraderDashboard = () => {
   const [depositWallet, setDepositWallet] = useState('');
   const [showAddCard, setShowAddCard] = useState(false);
   const [editingCard, setEditingCard] = useState(null);
+  const [showCreateTxn, setShowCreateTxn] = useState(false);
+  const [createTxnForm, setCreateTxnForm] = useState({ amount: '', card_id: '' });
   const [isWorking, setIsWorking] = useState(false);
   const [cardForm, setCardForm] = useState({
     card_number: '',
     bank_name: '',
     holder_name: '',
     limit: '',
-    currency: 'UAH',
+    currency: 'RUB',
     card_name: ''
   });
 
@@ -126,7 +128,7 @@ const TraderDashboard = () => {
       );
       toast.success('Карта добавлена!');
       setShowAddCard(false);
-      setCardForm({ card_number: '', bank_name: '', holder_name: '', limit: '', currency: 'UAH', card_name: '' });
+      setCardForm({ card_number: '', bank_name: '', holder_name: '', limit: '', currency: 'RUB', card_name: '' });
       fetchCards();
     } catch (error) {
       toast.error(error.response?.data?.detail || 'Ошибка добавления карты');
@@ -245,7 +247,7 @@ const TraderDashboard = () => {
               <div>
                 <p className="text-xs text-gray-600">Заработок сегодня</p>
                 <h3 className="text-xl font-bold text-green-600">
-                  {stats ? stats.today_profit.toFixed(2) : '0.00'} UAH
+                  {stats ? stats.today_profit.toFixed(2) : '0.00'} RUB
                 </h3>
               </div>
             </div>
@@ -259,7 +261,7 @@ const TraderDashboard = () => {
               <div>
                 <p className="text-xs text-gray-600">Всего заработано</p>
                 <h3 className="text-xl font-bold text-blue-600">
-                  {stats ? stats.total_profit.toFixed(2) : '0.00'} UAH
+                  {stats ? stats.total_profit.toFixed(2) : '0.00'} RUB
                 </h3>
               </div>
             </div>
@@ -323,10 +325,12 @@ const TraderDashboard = () => {
               <h3 className="text-xl font-semibold">Мои карты</h3>
               <span className="text-sm text-gray-600 bg-gray-100 px-3 py-1 rounded-full">{cards.length}</span>
             </div>
-            <Button onClick={() => setShowAddCard(true)} className="bg-black text-white btn-glass">
+            <div className="flex items-center gap-2">              
+              <Button onClick={() => setShowAddCard(true)} className="bg-black text-white btn-glass">
               <Plus className="mr-2 h-4 w-4" />
               Добавить карту
             </Button>
+            </div>
           </div>
 
           <div className="max-h-[450px] overflow-y-auto space-y-2 pr-2">
@@ -350,7 +354,7 @@ const TraderDashboard = () => {
                       </div>
                       <div className="flex items-center gap-2 mt-1.5">
                         <span className="text-xs text-gray-500 whitespace-nowrap">
-                          {card.current_usage.toFixed(0)} / {card.limit.toFixed(0)} UAH
+                          {card.current_usage.toFixed(0)} / {card.limit.toFixed(0)} RUB
                         </span>
                         <div className="flex-1 bg-gray-800/50 rounded-full h-1.5 min-w-[80px]">
                           <div 
@@ -391,14 +395,14 @@ const TraderDashboard = () => {
         {pendingTransactions.length > 0 && (
           <div className="glass-card rounded-2xl p-6 mb-6 animate-fade-in">
             <h3 className="text-xl font-semibold mb-4">Ожидают подтверждения</h3>
-            <div className="space-y-3">
+            <div className="max-h-[320px] overflow-y-auto space-y-3 pr-2">
               {pendingTransactions.map((tx) => (
                 <div key={tx.id} className="glass-card rounded-xl p-4 hover-lift">
                   <div className="flex items-center justify-between">
                     <div className="flex-1">
                       <div className="flex items-center gap-2 mb-1">
                         <Clock className="h-5 w-5 text-yellow-600" />
-                        <span className="font-semibold">{tx.amount.toFixed(2)} UAH</span>
+                        <span className="font-semibold">{(tx.amount_to_pay ?? tx.amount).toFixed(2)} RUB</span>
                       </div>
                       {tx.card && (
                         <p className="text-sm text-gray-600">
@@ -408,6 +412,9 @@ const TraderDashboard = () => {
                       <p className="text-xs text-gray-500">
                         {new Date(tx.created_at).toLocaleString('ru-RU')}
                       </p>
+                      {tx.commission_amount !== undefined && (
+                        <p className="text-xs text-gray-500 mt-1">Комиссия: {tx.commission_amount.toFixed(2)} RUB</p>
+                      )}
                       {tx.usdt_requested && (
                         <p className="text-xs text-gray-500 mt-1">
                           Клиент получит: {tx.usdt_requested.toFixed(2)} USDT
@@ -428,18 +435,20 @@ const TraderDashboard = () => {
         )}
 
         <div className="glass-card rounded-2xl p-6 animate-fade-in">
-          <h3 className="text-xl font-semibold mb-4">Завершённые транзакции</h3>
-          <div className="space-y-3">
+          <div className="flex items-center justify-between mb-4">
+            <h3 className="text-xl font-semibold">Завершённые транзакции</h3>
+          </div>
+          <div className="max-h-[380px] overflow-y-auto space-y-3 pr-2">
             {completedTransactions.length === 0 ? (
               <p className="text-center text-gray-500 py-8">Нет завершённых транзакций</p>
             ) : (
-              completedTransactions.slice(0, 10).map((tx) => (
+              completedTransactions.slice(0, 50).map((tx) => (
                 <div key={tx.id} className="glass-card rounded-xl p-4 hover-lift">
                   <div className="flex items-center justify-between">
                     <div className="flex-1">
                       <div className="flex items-center gap-2 mb-1">
                         <CheckCircle className="h-5 w-5 text-green-600" />
-                        <span className="font-semibold">{tx.amount.toFixed(2)} UAH</span>
+                        <span className="font-semibold">{(tx.amount_to_pay ?? tx.amount).toFixed(2)} RUB</span>
                       </div>
                       {tx.card && (
                         <p className="text-sm text-gray-600">
@@ -545,6 +554,50 @@ const TraderDashboard = () => {
               </Button>
             </div>
           )}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={showCreateTxn} onOpenChange={setShowCreateTxn}>
+        <DialogContent className="glass-card max-h-[90vh] overflow-y-auto">          
+          <div className="space-y-4">
+            <Input
+              type="number"
+              placeholder="Сумма (RUB)"
+              value={createTxnForm.amount}
+              onChange={(e) => setCreateTxnForm({ ...createTxnForm, amount: e.target.value })}
+              className="glass-card"
+            />
+            <Select value={createTxnForm.card_id} onValueChange={(val) => setCreateTxnForm({ ...createTxnForm, card_id: val })}>
+              <SelectTrigger className="glass-card">
+                <SelectValue placeholder="Выберите карту" />
+              </SelectTrigger>
+              <SelectContent>
+                {cards.map((c) => (
+                  <SelectItem key={c.id} value={c.id}>{c.card_name || c.bank_name} - {c.card_number}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Button onClick={async () => {
+              if (!createTxnForm.amount || !createTxnForm.card_id) {
+                toast.error('Укажите сумму и карту');
+                return;
+              }
+              try {
+                const res = await axios.post(
+                  `${API_URL}/api/trader/create-transaction`,
+                  { amount: parseFloat(createTxnForm.amount), card_id: createTxnForm.card_id },
+                  { headers: { Authorization: `Bearer ${token}` } }
+                );
+                toast.success('Заявка создана');
+                setShowCreateTxn(false);
+                setCreateTxnForm({ amount: '', card_id: '' });
+                fetchTransactions();
+                fetchCards();
+              } catch (error) {
+                toast.error(error.response?.data?.detail || 'Ошибка создания заявки');
+              }
+            }} className="w-full bg-black text-white btn-glass">Создать</Button>
+          </div>
         </DialogContent>
       </Dialog>
     </div>

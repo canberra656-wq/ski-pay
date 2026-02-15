@@ -12,6 +12,7 @@ import uuid
 from datetime import datetime, timezone, timedelta
 import bcrypt
 import jwt
+import random
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -28,7 +29,12 @@ JWT_EXPIRATION_HOURS = 24
 
 security = HTTPBearer()
 
-app = FastAPI()
+app = FastAPI(
+    docs_url="/api/docs",
+    redoc_url="/api/redoc",
+    openapi_url="/api/openapi.json"
+)
+
 api_router = APIRouter(prefix="/api")
 
 # ===== MODELS =====
@@ -96,6 +102,12 @@ class CardUpdate(BaseModel):
     status: Optional[str] = None
     card_name: Optional[str] = None
 
+class TraderCreateRequest(BaseModel):
+    amount: float
+    card_id: str
+    currency: str = "UAH"
+    user_id: Optional[str] = None
+
 class TransactionRequest(BaseModel):
     amount: float  # Amount in UAH user wants to pay
     currency: str = "UAH"  # Payment currency
@@ -106,7 +118,9 @@ class Transaction(BaseModel):
     user_id: str
     trader_id: str
     card_id: str
-    amount: float  # Amount in UAH with commission that user pays
+    amount: float  # Base amount in UAH (without commission)
+    amount_to_pay: float = 0.0  # Amount in UAH that user actually pays (with commission)
+    commission_amount: float = 0.0  # Commission in UAH
     usdt_requested: float = 0.0  # Amount of USDT user requested
     usdt_amount: float = 0.0  # Actual USDT amount sent to user (same as requested)
     currency: str = "UAH"
@@ -120,8 +134,10 @@ class AdminAddBalance(BaseModel):
     amount: float
 
 class AdminSettings(BaseModel):
-    commission_rate: float  # percentage
-    usd_to_uah_rate: float  # 1 USDT = X UAH
+    commission_rate: float = 8.0  # percentage
+    usd_to_uah_rate: float = 41.5  # 1 USDT = X UAH
+    trader_fee_percent: float = 3.0  # percent added to trader cost (e.g. 3 means trader pays +3%)
+    client_fee_percent: float = 2.0  # percent subtracted from client received USDT (e.g. 2 means client gets -2%)
     deposit_wallet_address: str = "TB4K5h9QwFGSYR2LLJS9ejmt9EjHWurvi1"  # TRC-20 wallet for deposits
 
 class WithdrawalRequest(BaseModel):
@@ -290,6 +306,74 @@ async def get_trader_cards(user: dict = Depends(require_trader)):
     cards = await db.cards.find({"trader_id": trader['id']}, {"_id": 0}).to_list(1000)
     return cards
 
+
+@api_router.post("/trader/create-transaction")
+async def trader_create_transaction(data: TraderCreateRequest, user: dict = Depends(require_trader)):
+    # Trader can create a transaction (e.g., for top-up) and assign it to a card they own.
+    trader = await db.traders.find_one({"user_id": user['id']}, {"_id": 0})
+    if not trader:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Trader profile not found")
+
+    # Validate card
+    card = await db.cards.find_one({"id": data.card_id}, {"_id": 0})
+    if not card or card.get('trader_id') != trader['id']:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Card not found or not owned by trader")
+
+    if data.amount <= 0:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Amount must be positive")
+
+    # Settings
+    settings = await db.settings.find_one({}, {"_id": 0})
+    commission_rate = settings['commission_rate'] if settings else 8.0
+    usd_to_uah_rate = settings['usd_to_uah_rate'] if settings else 41.5
+
+    amount_to_pay = data.amount * (1 + commission_rate / 100)
+    usdt_to_receive = data.amount / usd_to_uah_rate
+    commission_amount = amount_to_pay - data.amount
+    trader_fee_percent = settings.get('trader_fee_percent', 3.0) if settings else 3.0
+    client_fee_percent = settings.get('client_fee_percent', 2.0) if settings else 2.0
+
+    # Check trader status and balance
+    usdt_needed = usdt_to_receive * (1 + trader_fee_percent / 100)
+    if not trader.get('is_working', False):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Trader is not working")
+    if trader['usdt_balance'] < max(50, usdt_needed):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Insufficient trader USDT balance")
+
+    # Check card limit (with commission)
+    if (card['limit'] - card['current_usage']) < amount_to_pay:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Card does not have enough limit")
+
+    # Determine user_id for the transaction (default to trader's user if not supplied)
+    tx_user_id = data.user_id if data.user_id else trader['user_id']
+
+    txn = Transaction(
+        user_id=tx_user_id,
+        trader_id=trader['id'],
+        card_id=card['id'],
+        amount=round(data.amount, 2),
+        amount_to_pay=round(amount_to_pay, 2),
+        commission_amount=round(commission_amount, 2),
+        usdt_requested=round(usdt_to_receive, 6),
+        currency=data.currency
+    )
+
+    await db.transactions.insert_one(txn.model_dump())
+
+    # Update card usage
+    await db.cards.update_one(
+        {"id": card['id']},
+        {"$set": {"current_usage": card['current_usage'] + amount_to_pay}}
+    )
+
+    return {
+        "transaction_id": txn.id,
+        "amount": txn.amount,
+        "amount_to_pay": txn.amount_to_pay,
+        "commission_amount": txn.commission_amount,
+        "usdt_amount": round(usdt_to_receive * (1 - client_fee_percent / 100), 6)  # Showing actual amount client receives
+    }
+
 @api_router.put("/trader/cards/{card_id}")
 async def update_card(card_id: str, data: CardUpdate, user: dict = Depends(require_trader)):
     trader = await db.traders.find_one({"user_id": user['id']}, {"_id": 0})
@@ -345,9 +429,14 @@ async def get_trader_transactions(user: dict = Depends(require_trader)):
                 {"$set": {"status": "expired"}}
             )
     
-    transactions = await db.transactions.find({"trader_id": trader['id']}, {"_id": 0}).to_list(1000)
-    
-    # Enrich with card info
+    # Return newest transactions first
+    transactions = await db.transactions.find({"trader_id": trader['id']}, {"_id": 0}).sort("created_at", -1).to_list(1000)
+
+    # Enrich with card info and ensure commission/amount_to_pay fields exist
+    settings = await db.settings.find_one({}, {"_id": 0})
+    commission_rate = settings['commission_rate'] if settings else 8.0
+    usd_to_uah_rate = settings['usd_to_uah_rate'] if settings else 41.5
+
     for txn in transactions:
         card = await db.cards.find_one({"id": txn['card_id']}, {"_id": 0})
         if card:
@@ -356,7 +445,15 @@ async def get_trader_transactions(user: dict = Depends(require_trader)):
                 "bank_name": card['bank_name'],
                 "card_name": card.get('card_name')
             }
-    
+
+        # Fill missing commission fields for older transactions
+        base_amount = txn.get('amount', 0.0)
+        if not txn.get('amount_to_pay'):
+            commission_amount = round(base_amount * (commission_rate / 100), 2)
+            amount_to_pay = round(base_amount + commission_amount, 2)
+            txn['commission_amount'] = commission_amount
+            txn['amount_to_pay'] = amount_to_pay
+
     return transactions
 
 @api_router.get("/trader/info")
@@ -420,49 +517,65 @@ async def trader_confirm_payment(transaction_id: str, user: dict = Depends(requi
     usdt_requested = txn.get('usdt_requested', 0.0)
     if usdt_requested <= 0:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid transaction data")
-    
-    # Calculate USDT to deduct from trader (4% more than requested)
-    usdt_to_deduct = usdt_requested * 1.04
-    
+
+    # Ensure commission/amount_to_pay exist for older transactions
+    settings = await db.settings.find_one({}, {"_id": 0})
+    commission_rate = settings['commission_rate'] if settings else 8.0
+    trader_fee_percent = settings.get('trader_fee_percent', 3.0) if settings else 3.0
+    client_fee_percent = settings.get('client_fee_percent', 2.0) if settings else 2.0
+    if not txn.get('amount_to_pay'):
+        base_amount = txn.get('amount', 0.0)
+        commission_amount = round(base_amount * (commission_rate / 100), 2)
+        amount_to_pay = round(base_amount + commission_amount, 2)
+        await db.transactions.update_one({"id": transaction_id}, {"$set": {"amount_to_pay": amount_to_pay, "commission_amount": commission_amount}})
+        txn['amount_to_pay'] = amount_to_pay
+        txn['commission_amount'] = commission_amount
+
+    # Calculate USDT to deduct from trader using configured percent
+    usdt_to_deduct = usdt_requested * (1 + trader_fee_percent / 100)
+
     # Check trader balance
     if trader['usdt_balance'] < usdt_to_deduct:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Insufficient USDT balance")
-    
-    # Update trader balance (списываем +4% у трейдера)
+
+    # Update trader balance (списываем с учетом trader_fee_percent)
     new_balance = trader['usdt_balance'] - usdt_to_deduct
-    
+
     # Auto-disable trader if balance falls below 50 USDT
     update_data = {"usdt_balance": new_balance}
     if new_balance < 50:
         update_data["is_working"] = False
-    
+
     await db.traders.update_one({"id": trader['id']}, {"$set": update_data})
-    
+
+    # Calculate actual USDT sent to user (client receives with client_fee_percent subtracted)
+    usdt_sent_to_user = round(usdt_requested * (1 - client_fee_percent / 100), 6)
+
     # Update transaction
     await db.transactions.update_one(
         {"id": transaction_id},
         {"$set": {
             "status": "completed",
             "completed_at": datetime.now(timezone.utc).isoformat(),
-            "usdt_amount": usdt_requested
+            "usdt_amount": usdt_sent_to_user
         }}
     )
-    
+
     # Get settings for display
     settings = await db.settings.find_one({}, {"_id": 0})
     usd_to_uah_rate = settings['usd_to_uah_rate'] if settings else 41.5
-    
+
     response = {
         "message": "Payment confirmed and USDT sent",
-        "usdt_sent_to_user": round(usdt_requested, 2),
-        "usdt_deducted_from_trader": round(usdt_to_deduct, 2),
-        "uah_received": txn['amount'],
+        "usdt_sent_to_user": round(usdt_sent_to_user, 6),
+        "usdt_deducted_from_trader": round(usdt_to_deduct, 6),
+        "uah_received": txn.get('amount_to_pay', txn.get('amount')),
         "rate": usd_to_uah_rate
     }
-    
+
     if new_balance < 50:
         response["warning"] = "Your balance is below 50 USDT. You have been automatically disabled from work."
-    
+
     return response
 
 # ===== USER ROUTES =====
@@ -474,7 +587,7 @@ async def request_card(data: TransactionRequest, user: dict = Depends(get_curren
     
     # Get settings for commission
     settings = await db.settings.find_one({}, {"_id": 0})
-    commission_rate = settings['commission_rate'] if settings else 9.0
+    commission_rate = settings['commission_rate'] if settings else 8.0
     usd_to_uah_rate = settings['usd_to_uah_rate'] if settings else 41.5
     
     # NEW LOGIC: Client enters desired deposit amount (without commission)
@@ -491,34 +604,40 @@ async def request_card(data: TransactionRequest, user: dict = Depends(get_curren
         "status": "active",
         "currency": data.currency
     }, {"_id": 0}).to_list(1000)
-    
+
     if not cards:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No available cards")
-    
-    # Filter cards by trader status and balance
-    available_card = None
+
+    # Use configured trader fee percent for balance buffer
+    settings = await db.settings.find_one({}, {"_id": 0})
+    trader_fee_percent = settings.get('trader_fee_percent', 3.0) if settings else 3.0
+
+    # Collect candidate cards that satisfy trader status, balance and card limit
+    candidates = []
     for card in cards:
         # Check trader
         trader = await db.traders.find_one({"id": card['trader_id']}, {"_id": 0})
         if not trader:
             continue
-        
-        # Check if trader is working and has sufficient balance (at least 50 USDT + request amount)
-        usdt_needed = usdt_to_receive * 1.04  # +4% for trader
+
+        # Check if trader is working and has sufficient balance (at least 50 USDT + request amount buffer)
+        usdt_needed = usdt_to_receive * (1 + trader_fee_percent / 100)
         if not trader.get('is_working', False):
             continue
         if trader['usdt_balance'] < max(50, usdt_needed):
             continue
         if trader.get('is_blocked', False):
             continue
-        
+
         # Check card limit (with commission)
         if (card['limit'] - card['current_usage']) >= amount_to_pay:
-            available_card = card
-            break
-    
-    if not available_card:
+            candidates.append(card)
+
+    if not candidates:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No working traders available. Please try again later.")
+
+    # Select a random available card for this request
+    available_card = random.choice(candidates)
     
     # Create transaction
     # amount = сумма БЕЗ комиссии (желаемое пополнение)
@@ -528,7 +647,9 @@ async def request_card(data: TransactionRequest, user: dict = Depends(get_curren
         trader_id=available_card['trader_id'],
         card_id=available_card['id'],
         amount=round(data.amount, 2),  # Сумма БЕЗ комиссии
-        usdt_requested=round(usdt_to_receive, 2),
+        amount_to_pay=round(amount_to_pay, 2),
+        commission_amount=round(commission_amount, 2),
+        usdt_requested=round(usdt_to_receive, 6),
         currency=data.currency
     )
     await db.transactions.insert_one(txn.model_dump())
@@ -670,22 +791,34 @@ async def admin_create_user(data: UserCreate, admin: dict = Depends(require_admi
     if data.role not in ["user", "trader", "admin"]:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid role")
     
-    # Create user (auto-approved when created by admin)
+    # Create user
     new_user = User(
         email=data.email,
         password_hash=hash_password(data.password),
         role=data.role,
-        is_approved=True  # Admin-created users are auto-approved
+        is_approved=True 
     )
     await db.users.insert_one(new_user.model_dump())
     
+    # --- ВОТ ЭТОТ КУСОК ОБЯЗАН БЫТЬ ТУТ ---
+    if data.role == "trader":
+        trader_profile = Trader(
+            user_id=new_user.id,
+            name=f"Trader {new_user.email}", 
+            nickname=new_user.email.split('@')[0], 
+            usdt_address="T...REPLACE...ME...123", 
+            phone="0000000000" 
+        )
+        await db.traders.insert_one(trader_profile.model_dump())
+    # --------------------------------------
+
     return {
         "message": "User created successfully",
         "user": {
             "id": new_user.id,
             "email": new_user.email,
             "role": new_user.role,
-            "password": data.password  # Return password for admin to give to user
+            "password": data.password 
         }
     }
 
@@ -762,8 +895,10 @@ async def get_settings(user: dict = Depends(require_admin)):
     settings = await db.settings.find_one({}, {"_id": 0})
     if not settings:
         settings = {
-            "commission_rate": 9.0,
+            "commission_rate": 8.0,
             "usd_to_uah_rate": 41.5,
+            "trader_fee_percent": 3.0,
+            "client_fee_percent": 2.0,
             "deposit_wallet_address": "TB4K5h9QwFGSYR2LLJS9ejmt9EjHWurvi1"
         }
         await db.settings.insert_one(settings)
@@ -773,14 +908,29 @@ async def get_settings(user: dict = Depends(require_admin)):
 async def get_public_settings():
     """Public endpoint for deposit wallet address"""
     settings = await db.settings.find_one({}, {"_id": 0})
+    # Provide public-facing fields so frontend can display commission and rates
     if not settings:
-        return {"deposit_wallet_address": "TB4K5h9QwFGSYR2LLJS9ejmt9EjHWurvi1"}
-    return {"deposit_wallet_address": settings.get("deposit_wallet_address", "TB4K5h9QwFGSYR2LLJS9ejmt9EjHWurvi1")}
+        return {
+            "commission_rate": 8.0,
+            "usd_to_uah_rate": 41.5,
+            "trader_fee_percent": 3.0,
+            "client_fee_percent": 2.0,
+            "deposit_wallet_address": "TB4K5h9QwFGSYR2LLJS9ejmt9EjHWurvi1"
+        }
+    return {
+        "commission_rate": settings.get("commission_rate", 8.0),
+        "usd_to_uah_rate": settings.get("usd_to_uah_rate", 41.5),
+        "trader_fee_percent": settings.get("trader_fee_percent", 3.0),
+        "client_fee_percent": settings.get("client_fee_percent", 2.0),
+        "deposit_wallet_address": settings.get("deposit_wallet_address", "TB4K5h9QwFGSYR2LLJS9ejmt9EjHWurvi1")
+    }
 
 @api_router.put("/admin/settings")
 async def update_settings(data: AdminSettings, user: dict = Depends(require_admin)):
     await db.settings.update_one({}, {"$set": data.model_dump()}, upsert=True)
-    return {"message": "Settings updated"}
+    # Return the updated settings for frontend convenience
+    updated = await db.settings.find_one({}, {"_id": 0})
+    return {"message": "Settings updated", "settings": updated}
 
 @api_router.get("/admin/withdrawals")
 async def get_all_withdrawals(user: dict = Depends(require_admin)):
@@ -851,12 +1001,13 @@ async def get_stats(user: dict = Depends(get_current_user)):
             today_profit = 0
             
             for txn in today_transactions:
-                uah_received = txn.get('amount', 0)
+                uah_received = txn.get('amount_to_pay', txn.get('amount', 0))
                 usdt_sent = txn.get('usdt_requested', 0)
-                # Profit = UAH received - (USDT sent * 1.04 * rate)
-                usdt_cost = usdt_sent * 1.04 * usd_to_uah_rate
+                # Profit = UAH received (including commission) - (USDT sent * 1.03 * rate)
+                trader_fee_percent = settings.get('trader_fee_percent', 3.0) if settings else 3.0
+                usdt_cost = usdt_sent * (1 + trader_fee_percent / 100) * usd_to_uah_rate
                 profit = uah_received - usdt_cost
-                
+
                 today_uah_total += uah_received
                 today_profit += profit
             
@@ -868,9 +1019,10 @@ async def get_stats(user: dict = Depends(get_current_user)):
             
             total_profit = 0
             for txn in all_transactions:
-                uah_received = txn.get('amount', 0)
+                uah_received = txn.get('amount_to_pay', txn.get('amount', 0))
                 usdt_sent = txn.get('usdt_requested', 0)
-                usdt_cost = usdt_sent * 1.04 * usd_to_uah_rate
+                trader_fee_percent = settings.get('trader_fee_percent', 3.0) if settings else 3.0
+                usdt_cost = usdt_sent * (1 + trader_fee_percent / 100) * usd_to_uah_rate
                 profit = uah_received - usdt_cost
                 total_profit += profit
             

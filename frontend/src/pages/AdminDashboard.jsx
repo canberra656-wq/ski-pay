@@ -17,7 +17,7 @@ const AdminDashboard = () => {
   const [traders, setTraders] = useState([]);
   const [transactions, setTransactions] = useState([]);
   const [stats, setStats] = useState(null);
-  const [settings, setSettings] = useState({ commission_rate: 9, usd_to_uah_rate: 41.5, deposit_wallet_address: '' });
+  const [settings, setSettings] = useState({ commission_rate: 8, usd_to_uah_rate: 41.5, trader_fee_percent: 3, client_fee_percent: 2, deposit_wallet_address: '' });
   const [showAddUser, setShowAddUser] = useState(false);
   const [showAddBalance, setShowAddBalance] = useState(false);
   const [selectedTrader, setSelectedTrader] = useState(null);
@@ -163,6 +163,8 @@ const AdminDashboard = () => {
         { headers: { Authorization: `Bearer ${token}` } }
       );
       toast.success('Настройки обновлены!');
+      // Refresh settings from server to ensure UI shows persisted values
+      fetchSettings();
     } catch (error) {
       toast.error(error.response?.data?.detail || 'Ошибка обновления настроек');
     }
@@ -542,6 +544,24 @@ const AdminDashboard = () => {
                   type="number"
                   value={settings.commission_rate}
                   onChange={(e) => setSettings({ ...settings, commission_rate: parseFloat(e.target.value) })}
+                  className="glass-card"
+                />
+              </div>
+              <div>
+                <label className="text-sm text-gray-600 mb-1 block">Комиссия трейдера (%)</label>
+                <Input
+                  type="number"
+                  value={settings.trader_fee_percent}
+                  onChange={(e) => setSettings({ ...settings, trader_fee_percent: parseFloat(e.target.value) })}
+                  className="glass-card"
+                />
+              </div>
+              <div>
+                <label className="text-sm text-gray-600 mb-1 block">Комиссия клиента (%)</label>
+                <Input
+                  type="number"
+                  value={settings.client_fee_percent}
+                  onChange={(e) => setSettings({ ...settings, client_fee_percent: parseFloat(e.target.value) })}
                   className="glass-card"
                 />
               </div>
